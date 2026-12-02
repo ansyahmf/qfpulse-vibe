@@ -1,11 +1,17 @@
-import { AlertTriangle, ArrowRight, Clock, Globe } from 'lucide-react';
-import type { AssetCategory, TimeframeHours } from '../types/market';
+import { AlertTriangle, ArrowRight, Bell, BellRing, Clock, Globe, X } from 'lucide-react';
+import type {
+  ActiveExecutionReminder,
+  AssetCategory,
+  TimeframeHours,
+} from '../types/market';
 import type {
   AssetMarketSessionStatus,
   EntryPlanMode,
   EntryPlanState,
   ExecutionWindowSummary,
 } from '../utils/executionWindow';
+import { formatReminderCountdownShort } from '../utils/executionReminder';
+import { formatUsdPrice } from '../utils/marketMath';
 
 interface ExecutionWindowCardProps {
   symbol: string;
@@ -14,8 +20,12 @@ interface ExecutionWindowCardProps {
   entryPlan: EntryPlanState;
   windowSummary: ExecutionWindowSummary;
   marketSession: AssetMarketSessionStatus;
+  activeReminderForSymbol: ActiveExecutionReminder | null;
+  nowMs: number;
   onSelectPreset: (mode: Exclude<EntryPlanMode, 'custom'>) => void;
   onCustomTimeChange: (hhmmWib: string) => void;
+  onConfirmEntryReminder: () => void;
+  onCancelReminder: (reminderId: string) => void;
 }
 
 const PRESETS: ReadonlyArray<{ mode: Exclude<EntryPlanMode, 'custom'>; label: string }> = [
@@ -27,7 +37,8 @@ const PRESETS: ReadonlyArray<{ mode: Exclude<EntryPlanMode, 'custom'>; label: st
 /**
  * Smart Entry & Target Exit Time Planner (WIB) — 0 API Quota Used.
  * Clean Minimalist Frosted Glass block inside HeroSpotlight with Karla tabular-nums,
- * interactive entry simulation, live countdown bar, and GOOGL vs 24/7 Crypto session awareness.
+ * interactive entry simulation, live countdown bar, GOOGL vs 24/7 Crypto session awareness,
+ * and 1-click "Konfirmasi Entry & Pasang Reminder" alert locking.
  */
 export function ExecutionWindowCard({
   symbol,
@@ -36,8 +47,12 @@ export function ExecutionWindowCard({
   entryPlan,
   windowSummary,
   marketSession,
+  activeReminderForSymbol,
+  nowMs,
   onSelectPreset,
   onCustomTimeChange,
+  onConfirmEntryReminder,
+  onCancelReminder,
 }: ExecutionWindowCardProps) {
   const sessionToneClass =
     marketSession.tone === 'active'
@@ -45,6 +60,8 @@ export function ExecutionWindowCard({
       : marketSession.tone === 'extended'
       ? 'text-[#60A5FA]'
       : 'text-[#F59E0B]';
+
+  const horizonLabel = timeframeHours === 0.5 ? '30 Menit' : `${timeframeHours} Jam`;
 
   return (
     <div
@@ -59,7 +76,7 @@ export function ExecutionWindowCard({
             Execution Window
           </h2>
           <span className="text-[13px] text-[#94A3B8] tabular-nums">
-            · {timeframeHours} Jam
+            · {horizonLabel}
           </span>
         </div>
 
@@ -134,13 +151,13 @@ export function ExecutionWindowCard({
             <div className="pt-3.5 border-t border-white/[0.07] flex items-center justify-between gap-3 text-[13px] text-[#94A3B8]">
               <span>Mode Simulasi Jadwal Entry</span>
               <span className="tabular-nums text-[#CBD5E1] font-medium">
-                Durasi +{timeframeHours} Jam (WIB)
+                Durasi +{horizonLabel} (WIB)
               </span>
             </div>
           )}
         </div>
 
-        {/* Right: Minimalist Glass Entry Time Simulator (<input type="time"> + Quick Presets) */}
+        {/* Right: Minimalist Glass Entry Time Simulator (<input type="time"> + Quick Presets + Confirm Entry CTA) */}
         <div className="xl:col-span-5 flex flex-col justify-between gap-3">
           <div>
             <label
@@ -190,6 +207,59 @@ export function ExecutionWindowCard({
         </div>
       </div>
 
+      {/* Confirm Entry & Set Reminder Action Bar (0 API Quota) */}
+      <div className="mt-4 pt-4 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {activeReminderForSymbol ? (
+          <div
+            data-testid="locked-entry-reminder-info"
+            className="flex flex-1 flex-wrap items-center justify-between gap-3 rounded-2xl bg-[#10B981]/[0.08] border border-[#10B981]/25 px-4 py-3"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <BellRing className="w-4 h-4 text-[#10B981] shrink-0 animate-pulse" aria-hidden="true" />
+              <div className="text-xs sm:text-[13px] text-[#E2E8F0] tabular-nums">
+                <span className="font-semibold text-[#10B981]">Entry Terkunci:</span>{' '}
+                <span>{activeReminderForSymbol.entryLabelWib}</span>
+                <span aria-hidden="true" className="mx-1.5 text-[#64748B]">•</span>
+                <span>Entry {formatUsdPrice(activeReminderForSymbol.entryPriceUsd)}</span>
+                <span aria-hidden="true" className="mx-1.5 text-[#64748B]">→</span>
+                <span className="font-semibold text-[#F8FAFC]">
+                  Target Jual {activeReminderForSymbol.exitLabelWib}
+                </span>
+                <span aria-hidden="true" className="mx-1.5 text-[#64748B]">•</span>
+                <span className="text-[#10B981] font-semibold">
+                  Sisa {formatReminderCountdownShort(activeReminderForSymbol.exitMs - nowMs)}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="cancel-symbol-reminder-btn"
+              onClick={() => onCancelReminder(activeReminderForSymbol.id)}
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-200 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Batalkan Reminder</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            <p className="text-xs sm:text-[13px] text-[#94A3B8] leading-snug">
+              Sudah beli <span className="text-[#F8FAFC] font-semibold">{symbol}</span> di Pluang? Kunci jam entry &amp; aktifkan alarm pengingat Take Profit otomatis (5 menit sebelum &amp; tepat di jam target).
+            </p>
+            <button
+              type="button"
+              data-testid="confirm-entry-reminder-btn"
+              onClick={onConfirmEntryReminder}
+              className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 rounded-xl text-[13px] sm:text-sm font-semibold text-white bg-gradient-to-r from-[#3B82F6] to-[#6366F1] hover:brightness-110 active:scale-[0.99] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.22),0_10px_25px_-8px_rgba(59,130,246,0.45)] transition-all whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            >
+              <Bell className="w-4 h-4" aria-hidden="true" />
+              <span>Konfirmasi Entry &amp; Pasang Reminder</span>
+            </button>
+          </>
+        )}
+      </div>
+
       {/* Subtle US Stock (GOOGL) Out-of-Hours Gap Caution Note */}
       {category === 'US_STOCK' && marketSession.exitWarning && (
         <div
@@ -203,3 +273,4 @@ export function ExecutionWindowCard({
     </div>
   );
 }
+

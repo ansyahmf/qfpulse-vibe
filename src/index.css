@@ -83,6 +83,21 @@
   animation: float 5s ease-in-out infinite;
 }
 
+/* Interactive 3D <model-viewer> transparent canvas integration */
+model-viewer {
+  background-color: transparent;
+  --poster-color: transparent;
+  --progress-bar-color: transparent;
+  --progress-bar-height: 0px;
+  outline: none;
+}
+
+model-viewer:focus-visible {
+  outline: 2px solid rgba(59, 130, 246, 0.7);
+  outline-offset: 4px;
+  border-radius: 1rem;
+}
+
 /* Subtle macOS-style scrollbars for watchlist and viewport */
 ::-webkit-scrollbar {
   width: 6px;

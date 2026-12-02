@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ProgramfMascot } from './ProgramfMascot';
+import { ProgramfLogo } from './ProgramfLogo';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -7,8 +7,8 @@ interface SplashScreenProps {
 
 /**
  * Minimalist Glass Splash Screen (~1.4s total, 0 API calls):
- * Displays programf 3D Mascot, Audiowide H1 "pfPulse", Karla subtitle,
- * and a frosted glass progress line before smoothly fading into Standby Glass Hub.
+ * Displays lightweight frosted glass programf emblem capsule, Audiowide H1 "pfPulse",
+ * Karla subtitle, and progress bar for instant startup without waiting for 3D asset downloads.
  */
 export function SplashScreen({ onComplete }: SplashScreenProps) {
   const [isFadingOut, setIsFadingOut] = useState(false);
@@ -49,7 +49,13 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
       />
 
       <div className="relative z-10 flex flex-col items-center text-center max-w-md w-full">
-        <ProgramfMascot size="lg" className="mb-4" />
+        {/* Lightweight Frosted Glass Logo Capsule for Instant Splash Rendering */}
+        <div
+          data-testid="splash-logo-capsule"
+          className="mb-6 w-20 h-20 rounded-2xl bg-white/[0.04] backdrop-blur-2xl border border-white/[0.1] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14),0_20px_40px_-14px_rgba(59,130,246,0.3)] flex items-center justify-center"
+        >
+          <ProgramfLogo size={42} />
+        </div>
 
         <h1 className="font-audiowave text-[28px] sm:text-4xl leading-tight text-[#F8FAFC] tracking-[0.04em]">
           pfPulse

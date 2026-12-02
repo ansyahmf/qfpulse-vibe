@@ -13,9 +13,15 @@ import {
   candlesToPricePoints,
   computeTechnicalIndicators,
   getCandleIntervalForHorizon,
+  selectHighUpsideTop10,
   selectTopCandidates,
 } from '../utils/indicators';
 import { generateAnchoredCandles } from '../data/assets';
+import {
+  filterPluangActiveCryptoPool,
+  isAllowedPluangScreenerSymbol,
+  isPluangDelistedSymbol,
+} from '../data/pluangWhitelist';
 
 export type ScanStage = 1 | 2 | 3;
 
@@ -54,8 +60,8 @@ function throwIfAborted(signal?: AbortSignal) {
 }
 
 /**
- * Orchestrates Layer 1 (Unbounded Dynamic Discovery across 400+ Pluang-grade Spot Crypto + GOOGL)
- * and Layer 2 (Browser-side Quantitative Technical Screening of Top 25 -> Top 10),
+ * Orchestrates Layer 1 (Strict Pluang Whitelist Dynamic Discovery + GOOGL)
+ * and Layer 2 (Browser-side Quantitative High-Upside Breakout Screening of Top 25 -> Top 10),
  * emitting live progress stages and supporting clean AbortController cancellation.
  */
 export async function runDynamicMarketScan(
@@ -68,7 +74,7 @@ export async function runDynamicMarketScan(
   onProgress?.({ stage: 1 });
   throwIfAborted(signal);
 
-  // Layer 1A: Fetch live dynamic all-market pool (Binance *USDT >= $1M + CoinGecko + DexScreener + GOOGL)
+  // Layer 1A: Fetch live dynamic Pluang-whitelisted market pool + GOOGL
   const discoverRes = await fetch(
     forceRefresh
       ? `/api/screener/discover?force=1&interval=${encodeURIComponent(interval)}`
@@ -81,12 +87,16 @@ export async function runDynamicMarketScan(
   const discovery = (await discoverRes.json()) as DiscoveryApiResponse;
   throwIfAborted(signal);
 
-  // Layer 1B: Instant browser-side Pre-Filter Momentum Scoring (400+ -> Top 25)
-  const top25Candidates = selectTopCandidates(discovery.cryptoPool, 25);
+  // Strictly enforce Pluang Active Whitelist & Delisted Blacklist on client side as well
+  const activePluangPool = filterPluangActiveCryptoPool(discovery.cryptoPool);
+  const effectiveTotalDiscovered = activePluangPool.length + 1;
+
+  // Layer 1B: Instant browser-side Pre-Filter Momentum Scoring (Pluang Whitelist -> Top 25)
+  const top25Candidates = selectTopCandidates(activePluangPool, 25);
 
   onProgress?.({
     stage: 2,
-    discoveredCount: discovery.totalDiscovered,
+    discoveredCount: effectiveTotalDiscovered,
     candidateCount: top25Candidates.length,
   });
 
@@ -116,7 +126,7 @@ export async function runDynamicMarketScan(
     candlesBySymbol = candleData.candlesBySymbol ?? {};
   }
 
-  // Layer 2B: Compute all 6 quantitative indicators in the browser & rank Top 25 -> Top 10
+  // Layer 2B: Compute all 6 quantitative indicators + breakout flags in the browser
   const evaluatedCryptos = top25Candidates.map((candidate) => {
     const rawCandles = candlesBySymbol[candidate.symbol];
     const candles =
@@ -147,17 +157,9 @@ export async function runDynamicMarketScan(
     } satisfies ScreenerAsset;
   });
 
-  const top10Crypto: ScreenerAsset[] = evaluatedCryptos
-    .sort((a, b) => {
-      const scoreDiff = b.indicators.bullishConfluenceScore - a.indicators.bullishConfluenceScore;
-      if (scoreDiff !== 0) return scoreDiff;
-      return (b.preFilterScore ?? 0) - (a.preFilterScore ?? 0);
-    })
-    .slice(0, 10)
-    .map((item, idx) => ({
-      ...item,
-      rank: idx + 1,
-    }));
+  // Rank Top 10 prioritizing High-Upside Breakouts (>= +5.0%) with smart low-volatility fallback
+  const rankedTop10WithQuant = selectHighUpsideTop10(evaluatedCryptos, timeframeHours, 10);
+  const top10Crypto: ScreenerAsset[] = rankedTop10WithQuant.map(({ quantPrediction: _qp, ...asset }) => asset);
 
   // Compute GOOGL indicators from real Yahoo Finance candles (Rank 0, PINNED)
   const googlCandles =
@@ -202,23 +204,25 @@ export async function runDynamicMarketScan(
 
   const screenerAssets: ScreenerAsset[] = [googlAsset, ...top10Crypto];
 
-  const quantPredictions: Record<string, ExpertPrediction> = {};
-  for (const asset of screenerAssets) {
-    quantPredictions[asset.symbol] = buildQuantitativePrediction(
-      asset,
-      asset.indicators,
-      asset.rank,
+  const quantPredictions: Record<string, ExpertPrediction> = {
+    [googlAsset.symbol]: buildQuantitativePrediction(
+      googlAsset,
+      googlAsset.indicators,
+      0,
       timeframeHours
-    );
+    ),
+  };
+  for (const item of rankedTop10WithQuant) {
+    quantPredictions[item.symbol] = item.quantPrediction;
   }
 
   return {
     usdIdrRate: discovery.usdIdrRate,
     marketStatus: discovery.marketStatus,
     updatedAt: discovery.updatedAt,
-    totalDiscovered: discovery.totalDiscovered,
+    totalDiscovered: effectiveTotalDiscovered,
     candidateCount: top25Candidates.length,
-    cryptoPool: discovery.cryptoPool,
+    cryptoPool: activePluangPool,
     screenerAssets,
     quantPredictions,
   };
@@ -235,7 +239,13 @@ export async function fetchOnDemandToken(
 ): Promise<OnDemandTokenResult> {
   const cleanSymbol = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!cleanSymbol || cleanSymbol.length > 15) {
-    throw new Error('Simbol token tidak valid. Gunakan 1–15 karakter alfanumerik (contoh: HYPE, VIRTUAL, CLOUD).');
+    throw new Error('Simbol token tidak valid. Gunakan 1–15 karakter alfanumerik (contoh: SOL, CLOUD, FIGHT).');
+  }
+  if (isPluangDelistedSymbol(cleanSymbol)) {
+    throw new Error(`Token ${cleanSymbol} telah di-delist dari Pluang Spot dan diblokir dari pemindai.`);
+  }
+  if (!isAllowedPluangScreenerSymbol(cleanSymbol)) {
+    throw new Error(`Token ${cleanSymbol} tidak termasuk dalam daftar koin aktif Pluang Spot.`);
   }
 
   const interval = getCandleIntervalForHorizon(timeframeHours);

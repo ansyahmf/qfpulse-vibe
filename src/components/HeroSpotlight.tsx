@@ -1,5 +1,6 @@
 import { AlertCircle, ArrowDownRight, ArrowRight, ArrowUpRight, RefreshCw } from 'lucide-react';
 import type {
+  ActiveExecutionReminder,
   ExpertPrediction,
   MarketDataSource,
   PricePoint,
@@ -36,8 +37,12 @@ interface HeroSpotlightProps {
   entryPlan: EntryPlanState;
   executionWindow: ExecutionWindowSummary;
   marketSession: AssetMarketSessionStatus;
+  activeReminderForSymbol: ActiveExecutionReminder | null;
+  nowMs: number;
   onSelectEntryPreset: (mode: Exclude<EntryPlanMode, 'custom'>) => void;
   onCustomEntryTimeChange: (hhmmWib: string) => void;
+  onConfirmEntryReminder: () => void;
+  onCancelReminder: (reminderId: string) => void;
   onAnalyzeAsset: () => void;
 }
 
@@ -54,8 +59,12 @@ export function HeroSpotlight({
   entryPlan,
   executionWindow,
   marketSession,
+  activeReminderForSymbol,
+  nowMs,
   onSelectEntryPreset,
   onCustomEntryTimeChange,
+  onConfirmEntryReminder,
+  onCancelReminder,
   onAnalyzeAsset,
 }: HeroSpotlightProps) {
   const isBullish = prediction.direction === 'BULLISH';
@@ -93,6 +102,10 @@ export function HeroSpotlight({
     : `RANK #${asset.rank}`;
 
   const ind = asset.indicators;
+  const isHighUpside = prediction.predictedChangePercent >= 5.0 || Boolean(prediction.isHighUpside);
+  const isBreakoutAlert = Boolean(prediction.isBreakoutAlert || ind.isBreakoutAlert);
+  const showFallbackMomentumBadge =
+    asset.category === 'CRYPTO' && !isHighUpside && Boolean(asset.isFallbackMomentum);
 
   return (
     <section
@@ -106,7 +119,7 @@ export function HeroSpotlight({
         <div className="flex items-start sm:items-center gap-3.5 sm:gap-4 min-w-0">
           <AssetLogo symbol={asset.symbol} imageUrl={asset.imageUrl} size="lg" />
           <div className="min-w-0">
-            <div className="flex items-baseline gap-x-2.5 gap-y-1 flex-wrap">
+            <div className="flex items-center gap-x-2.5 gap-y-1.5 flex-wrap">
               <h1 className="font-audiowave text-2xl sm:text-[28px] leading-tight tracking-[0.03em] text-[#F8FAFC]">
                 {asset.symbol}
               </h1>
@@ -121,6 +134,33 @@ export function HeroSpotlight({
                 <span aria-hidden="true" className="text-[#64748B]">·</span>
                 <span>{rankLabel}</span>
               </span>
+
+              {isHighUpside && (
+                <span
+                  data-testid="hero-high-upside-badge"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-semibold text-emerald-200 bg-emerald-500/15 border border-emerald-400/30 shadow-[0_0_15px_-3px_rgba(16,185,129,0.35)] whitespace-nowrap"
+                >
+                  🔥 High Upside (+5%+)
+                </span>
+              )}
+
+              {isBreakoutAlert && (
+                <span
+                  data-testid="hero-breakout-badge"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-semibold text-blue-200 bg-blue-500/15 border border-blue-400/30 shadow-[0_0_15px_-3px_rgba(59,130,246,0.35)] whitespace-nowrap"
+                >
+                  ⚡ Breakout Alert
+                </span>
+              )}
+
+              {showFallbackMomentumBadge && (
+                <span
+                  data-testid="hero-fallback-momentum-badge"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-medium text-[#CBD5E1] bg-white/[0.04] border border-white/[0.1] whitespace-nowrap"
+                >
+                  Top Momentum Tersedia
+                </span>
+              )}
             </div>
             <p className="text-[13px] text-[#94A3B8] mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 leading-snug">
               <span>{asset.subtitle}</span>
@@ -208,7 +248,9 @@ export function HeroSpotlight({
               </div>
               <p className="mt-3.5 text-[15px] text-[#94A3B8] leading-snug">
                 Target{' '}
-                <span className="font-semibold text-[#F8FAFC]">{prediction.timeframeHours} Jam</span>
+                <span className="font-semibold text-[#F8FAFC]">
+                  {prediction.timeframeHours === 0.5 ? '30 Menit' : `${prediction.timeframeHours} Jam`}
+                </span>
                 <span aria-hidden="true" className="mx-2 text-[#64748B]">·</span>
                 <span
                   className="tabular-nums font-semibold text-[#F8FAFC]"
@@ -299,8 +341,12 @@ export function HeroSpotlight({
         entryPlan={entryPlan}
         windowSummary={executionWindow}
         marketSession={marketSession}
+        activeReminderForSymbol={activeReminderForSymbol}
+        nowMs={nowMs}
         onSelectPreset={onSelectEntryPreset}
         onCustomTimeChange={onCustomEntryTimeChange}
+        onConfirmEntryReminder={onConfirmEntryReminder}
+        onCancelReminder={onCancelReminder}
       />
 
       {/* Minimalist Trajectory Chart + Key Levels + Clean 3x2 Quantitative Indicators */}

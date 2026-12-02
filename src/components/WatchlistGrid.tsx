@@ -169,7 +169,7 @@ export function WatchlistGrid({
         })}
       </div>
 
-      {/* Unrestricted On-Demand Token Search Option */}
+      {/* Pluang Whitelist On-Demand Token Search Option */}
       {canRunDirectLookup && (
         <div
           className="rounded-2xl bg-white/[0.035] border border-white/[0.1] p-4 space-y-3"
@@ -177,10 +177,10 @@ export function WatchlistGrid({
         >
           <div>
             <p className="text-sm font-semibold text-[#F8FAFC]">
-              Pencarian Token Bebas (400+ Aset &amp; DEX)
+              Pencarian Koin Aktif Pluang Spot
             </p>
             <p className="text-xs text-[#94A3B8] mt-1 leading-relaxed">
-              Tarik data live, logo resmi, 6 indikator &amp; analisis AI instan.
+              Hanya memindai koin yang terdaftar aktif di Pluang Spot (otomatis memblokir koin delisted).
             </p>
           </div>
 
@@ -201,7 +201,7 @@ export function WatchlistGrid({
           {poolMatches.length > 0 && (
             <div className="pt-3 border-t border-white/[0.07] space-y-2">
               <p className="text-xs font-medium text-[#94A3B8]">
-                Ditemukan di Pool Pasar Live
+                Ditemukan di Whitelist Pluang Live
               </p>
               {poolMatches.slice(0, 3).map((match) => (
                 <button
@@ -242,7 +242,7 @@ export function WatchlistGrid({
           <div className="py-12 px-5 text-center rounded-2xl bg-white/[0.025] border border-white/[0.06]">
             <p className="text-base font-semibold text-[#F8FAFC]">Belum ada hasil di kategori ini</p>
             <p className="text-sm text-[#94A3B8] mt-1.5 leading-relaxed">
-              Ketik simbol token apapun (misal HYPE, CLOUD, VIRTUAL) atau tampilkan semua aset.
+              Ketik simbol koin aktif Pluang (misal CLOUD, FIGHT, GNS, VIRTUAL) atau tampilkan semua aset.
             </p>
             <button
               type="button"
@@ -264,6 +264,10 @@ export function WatchlistGrid({
             const isSelected = asset.symbol === selectedSymbol;
             const isBullish = pred.direction === 'BULLISH';
             const isBearish = pred.direction === 'BEARISH';
+            const isHighUpside = pred.predictedChangePercent >= 5.0 || Boolean(pred.isHighUpside);
+            const isBreakoutAlert = Boolean(pred.isBreakoutAlert || asset.indicators.isBreakoutAlert);
+            const showFallbackMomentum =
+              asset.category === 'CRYPTO' && !isHighUpside && Boolean(asset.isFallbackMomentum);
 
             return (
               <button
@@ -342,7 +346,7 @@ export function WatchlistGrid({
                       >
                         {formatSignedPercent(pred.predictedChangePercent)}
                         <span className="text-xs font-normal text-[#94A3B8] ml-0.5">
-                          /{timeframeHours}J
+                          /{timeframeHours === 0.5 ? '30M' : `${timeframeHours}J`}
                         </span>
                       </p>
                     )}
@@ -352,14 +356,49 @@ export function WatchlistGrid({
                   </div>
                 </div>
 
-                {/* Uniform WIB Target Exit Time Summary */}
-                <div className="w-full pt-2 border-t border-white/[0.05] flex items-center justify-between gap-2 text-[11px] sm:text-xs">
-                  <span className="text-[#94A3B8] truncate">
-                    {asset.category === 'US_STOCK' ? 'US Stock · NASDAQ' : '24/7 Spot Crypto'}
-                  </span>
+                {/* High-Upside (+5%+) / Breakout Alert / Fallback Momentum Badge + WIB Target Exit Time Summary */}
+                <div className="w-full pt-2 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    {isHighUpside ? (
+                      <span
+                        data-testid={`badge-high-upside-${asset.symbol}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-emerald-200 bg-emerald-500/15 border border-emerald-400/30 shadow-[0_0_12px_-3px_rgba(16,185,129,0.35)] whitespace-nowrap"
+                      >
+                        🔥 High Upside (+5%+)
+                      </span>
+                    ) : isBreakoutAlert ? (
+                      <span
+                        data-testid={`badge-breakout-${asset.symbol}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-blue-200 bg-blue-500/15 border border-blue-400/30 shadow-[0_0_12px_-3px_rgba(59,130,246,0.35)] whitespace-nowrap"
+                      >
+                        ⚡ Breakout Alert
+                      </span>
+                    ) : showFallbackMomentum ? (
+                      <span
+                        data-testid={`badge-fallback-momentum-${asset.symbol}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-[#CBD5E1] bg-white/[0.04] border border-white/[0.09] whitespace-nowrap"
+                      >
+                        Top Momentum Tersedia
+                      </span>
+                    ) : (
+                      <span className="text-[#94A3B8] truncate">
+                        {asset.category === 'US_STOCK' ? 'US Stock · NASDAQ' : 'Pluang Spot Crypto'}
+                      </span>
+                    )}
+
+                    {isHighUpside && isBreakoutAlert && (
+                      <span
+                        data-testid={`badge-breakout-${asset.symbol}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-blue-200 bg-blue-500/15 border border-blue-400/30 whitespace-nowrap"
+                      >
+                        ⚡ Breakout Alert
+                      </span>
+                    )}
+                  </div>
+
                   <span
                     data-testid="watchlist-target-time"
-                    className="tabular-nums font-medium text-[#CBD5E1] whitespace-nowrap shrink-0"
+                    className="tabular-nums font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 ml-auto"
                   >
                     {watchlistTargetLabel}
                   </span>

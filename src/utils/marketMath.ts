@@ -135,14 +135,14 @@ export function normalizeExpertPrediction(
 ): ExpertPrediction {
   const safeCurrent = currentPriceUsd > 0 ? currentPriceUsd : 1;
   const maxMove =
-    timeframeHours === 0.5 ? 3.5 : timeframeHours === 1 ? 5.5 : timeframeHours === 4 ? 9.5 : timeframeHours === 12 ? 15 : 22;
+    timeframeHours === 0.5 ? 6.5 : timeframeHours === 1 ? 8.5 : timeframeHours === 4 ? 13.5 : timeframeHours === 12 ? 17.5 : 24;
 
   let pct =
     typeof raw.predictedChangePercent === 'number' && Number.isFinite(raw.predictedChangePercent)
       ? raw.predictedChangePercent
-      : 1.25;
+      : 1.85;
 
-  let direction: SignalDirection =
+  const direction: SignalDirection =
     raw.direction === 'BULLISH' || raw.direction === 'BEARISH' || raw.direction === 'NEUTRAL'
       ? raw.direction
       : pct > 0.35
@@ -222,6 +222,10 @@ export function normalizeExpertPrediction(
       ? raw.riskRewardRatio.trim()
       : '1 : 2.1';
 
+  const isHighUpside = pct >= 5.0;
+  const isBreakoutAlert =
+    Boolean(indicators.isBreakoutAlert) || (pct >= 5.0 && indicators.rvol > 1.8);
+
   return {
     symbol,
     assetName: raw.assetName?.trim() || assetName,
@@ -244,6 +248,8 @@ export function normalizeExpertPrediction(
     source,
     generatedAt: new Date().toISOString(),
     modelName,
+    isHighUpside,
+    isBreakoutAlert,
   };
 }
 

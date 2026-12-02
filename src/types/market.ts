@@ -79,6 +79,9 @@ export interface TechnicalIndicators {
   atrPercent: number;
   bullishConfluenceScore: number;
   detectedPattern: string;
+  priceAccelerationPercent?: number;
+  isBreakoutAlert?: boolean;
+  isHighUpsideCandidate?: boolean;
 }
 
 export interface KeyLevels {
@@ -86,6 +89,8 @@ export interface KeyLevels {
   resistance: number;
   invalidation: number;
 }
+
+export type UpsideBadgeType = 'HIGH_UPSIDE' | 'BREAKOUT_ALERT' | 'TOP_MOMENTUM' | null;
 
 export interface ExpertPrediction {
   symbol: string;
@@ -105,15 +110,35 @@ export interface ExpertPrediction {
   source: 'gemini' | 'quant';
   generatedAt: string;
   modelName?: string;
+  isHighUpside?: boolean;
+  isBreakoutAlert?: boolean;
 }
 
 export interface ScreenerAsset extends DiscoveredAsset {
   rank: number; // 0 for GOOGL, 1..10 for Top 10, 99 for on-demand searched asset
   isPinned?: boolean;
   isOnDemand?: boolean;
+  isFallbackMomentum?: boolean;
   volatilityPercent: number;
   indicators: TechnicalIndicators;
   history: PricePoint[];
+}
+
+export interface ActiveExecutionReminder {
+  id: string;
+  symbol: string;
+  name: string;
+  timeframeHours: TimeframeHours;
+  entryPriceUsd: number;
+  targetPriceUsd: number;
+  predictedChangePercent: number;
+  entryMs: number;
+  exitMs: number;
+  entryLabelWib: string;
+  exitLabelWib: string;
+  createdAtMs: number;
+  notified5MinBefore: boolean;
+  notifiedTargetReached: boolean;
 }
 
 export interface DiscoveryApiResponse {

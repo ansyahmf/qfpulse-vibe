@@ -26,6 +26,11 @@ import {
   normalizeExpertPrediction,
   type RawExpertPredictionPayload,
 } from './src/utils/marketMath.ts';
+import {
+  isAllowedPluangScreenerSymbol,
+  isPluangDelistedSymbol,
+  isPluangWhitelistedCrypto,
+} from './src/data/pluangWhitelist.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,8 +86,8 @@ const EXCLUDED_STABLECOINS = new Set([
   'CBBTC',
 ]);
 
-// Popular Solana / DEX / Pluang ecosystem tokens supplemented via DexScreener if absent from Binance spot
-const DEX_ECOSYSTEM_QUERIES = ['CLOUD', 'GNS', 'FIGHT', 'HYPE', 'VIRTUAL', 'AI16Z'] as const;
+// Popular Solana / DEX / Pluang new-listing tokens supplemented via DexScreener if absent from Binance spot
+const DEX_ECOSYSTEM_QUERIES = ['CLOUD', 'GNS', 'FIGHT', 'HYPE', 'VIRTUAL', 'AIXBT'] as const;
 
 let cachedDiscovery: {
   cryptoPool: DiscoveredAsset[];
@@ -285,6 +290,7 @@ async function fetchBinanceAllSpotPairs(): Promise<Map<string, DiscoveredAsset>>
         const base = t.symbol.slice(0, -4).toUpperCase();
         if (!SYMBOL_REGEX.test(base)) continue;
         if (EXCLUDED_STABLECOINS.has(base) || isLeveragedToken(base)) continue;
+        if (!isPluangWhitelistedCrypto(base)) continue;
 
         const price = Number.parseFloat(t.lastPrice);
         const quoteVol = Number.parseFloat(t.quoteVolume);
@@ -534,6 +540,7 @@ async function getMarketDiscoverySnapshot(
   for (const coin of cgCoins) {
     const sym = coin.symbol?.trim().toUpperCase();
     if (!sym || !SYMBOL_REGEX.test(sym) || EXCLUDED_STABLECOINS.has(sym)) continue;
+    if (!isPluangWhitelistedCrypto(sym)) continue;
     const safeImage = sanitizeImageUrl(coin.image) ?? undefined;
     const existing = binanceMap.get(sym);
 
@@ -582,9 +589,9 @@ async function getMarketDiscoverySnapshot(
     }
   }
 
-  // Merge DexScreener Solana/DEX ecosystem tokens popular on Pluang (CLOUD, GNS, FIGHT, HYPE, VIRTUAL, AI16Z)
+  // Merge DexScreener Solana/DEX ecosystem tokens active on Pluang (CLOUD, GNS, FIGHT, HYPE, VIRTUAL, AIXBT)
   for (const dexAsset of dexResults) {
-    if (!dexAsset) continue;
+    if (!dexAsset || !isPluangWhitelistedCrypto(dexAsset.symbol)) continue;
     const existing = binanceMap.get(dexAsset.symbol);
     if (existing) {
       if (!existing.imageUrl && dexAsset.imageUrl) {
@@ -598,7 +605,7 @@ async function getMarketDiscoverySnapshot(
     }
   }
 
-  let cryptoPool = Array.from(binanceMap.values());
+  let cryptoPool = Array.from(binanceMap.values()).filter((a) => isPluangWhitelistedCrypto(a.symbol));
   let marketStatus: MarketDataSource = 'live';
 
   if (cryptoPool.length === 0) {
@@ -969,12 +976,14 @@ function formatItemForGeminiPrompt(item: PredictItemInput): string {
     `Candle=${ind.interval}, RSI14=${ind.rsi14} (${ind.rsiZone}), EMA9=${ind.ema9.toPrecision(5)}, EMA21=${ind.ema21.toPrecision(5)}, EMA50=${ind.ema50.toPrecision(5)}, EMA200=${ind.ema200.toPrecision(5)} (${ind.emaAlignmentLabel})`,
     `MACD_Hist=${ind.macdHistogram.toPrecision(4)} (BullCross=${ind.macdBullishCross}, Expanding=${ind.macdExpanding})`,
     `BB_Width=${ind.bbWidthPercent}% (Squeeze=${ind.bbSqueeze}, Breakout=${ind.bbBreakout}, Upper=${ind.bbUpper.toPrecision(5)}, Lower=${ind.bbLower.toPrecision(5)})`,
-    `RVOL=${ind.rvol}x, ATR14=${ind.atr14.toPrecision(4)} (${ind.atrPercent}%), QuantScore=${ind.bullishConfluenceScore}/100, Pattern=${ind.detectedPattern}`,
+      `RVOL=${ind.rvol}x, ATR14=${ind.atr14.toPrecision(4)} (${ind.atrPercent}%), Accel=${
+        ind.priceAccelerationPercent ?? 0
+      }%, BreakoutAlert=${Boolean(ind.isBreakoutAlert)}, QuantScore=${ind.bullishConfluenceScore}/100, Pattern=${ind.detectedPattern}`,
   ].join(' | ');
 }
 
 const EXPERT_SYSTEM_INSTRUCTION =
-  'Kamu adalah Senior Quantitative Technical Analyst untuk pfPulse (by programf). Evaluasi metrik kuantitatif nyata (RSI 14, EMA 9/21/50/200, MACD, Bollinger Bands, RVOL, ATR 14) secara disiplin, objektif, dan profesional. Kalibrasi target persentase terhadap ATR14 dan horizon jam. Jangan melebih-lebihkan target, jangan membuat saran beli/jual mutlak, dan sebutkan angka indikator aktual dalam 3 poin technicalBreakdown Bahasa Indonesia.';
+  'Kamu adalah Senior Quantitative Breakout & Momentum Analyst untuk pfPulse (by programf) khusus ekosistem Pluang Spot Crypto dan saham AS GOOGL. Prioritaskan deteksi dini koin yang berpotensi mengalami lonjakan harga eksplosif (High-Upside Breakout >= +5.0% hingga +15%+) ketika terkonfirmasi sinyal RVOL > 1.8x, Bollinger Band Squeeze Breakout, bullish MACD crossover, dan momentum surge. Evaluasi metrik kuantitatif nyata (RSI 14, EMA 9/21/50/200, MACD, Bollinger Bands, RVOL, ATR 14) secara objektif dan sebutkan angka indikator aktual dalam 3 poin technicalBreakdown Bahasa Indonesia.';
 
 async function startServer() {
   const app = express();
@@ -1073,6 +1082,18 @@ async function startServer() {
       const symbol = String(req.params.symbol || '').trim().toUpperCase();
       if (!isValidSymbol(symbol)) {
         res.status(400).json({ error: 'Format simbol token tidak valid (gunakan 1–15 huruf/angka).' });
+        return;
+      }
+      if (isPluangDelistedSymbol(symbol)) {
+        res.status(403).json({
+          error: `Token "${symbol}" telah di-delist dari Pluang Spot dan diblokir secara permanen.`,
+        });
+        return;
+      }
+      if (!isAllowedPluangScreenerSymbol(symbol)) {
+        res.status(404).json({
+          error: `Token "${symbol}" tidak terdaftar pada daftar koin aktif Pluang Spot.`,
+        });
         return;
       }
 
@@ -1261,14 +1282,14 @@ async function startServer() {
         `Evaluasi data kuantitatif 6 indikator nyata untuk GOOGL (Pinned) dan Top ${Math.max(
           0,
           items.length - 1
-        )} kandidat Spot Crypto hasil dynamic screener pada horizon tepat ${timeframeHours} Jam ke depan:`,
+        )} kandidat Spot Crypto Pluang hasil High-Upside Breakout & Pump Screener pada horizon tepat ${timeframeHours} Jam ke depan:`,
         '',
         rowsText,
         '',
         `Aturan keluaran wajib:`,
         `1. Kembalikan tepat ${items.length} objek dalam array predictions (satu untuk tiap simbol di atas).`,
-        `2. Pertahankan rank asli (0 untuk GOOGL, 1–10 untuk Top 10 Crypto).`,
-        `3. Kalibrasi predictedChangePercent secara disiplin terhadap ATR14 dan horizon ${timeframeHours}J.`,
+        `2. Pertahankan rank asli (0 untuk GOOGL, 1–10 untuk Top 10 Crypto Pluang).`,
+        `3. Untuk koin Crypto dengan konfluensi kuat (RVOL > 1.8x, Bollinger Squeeze Breakout, Bullish MACD Cross, atau QuantScore >= 72), proyeksikan target kenaikan eksplosif yang realistis (predictedChangePercent >= +5.0% hingga +15%+) selaras dengan ATR dan momentum breakout.`,
         `4. Tentukan probabilityPercent antara 55 hingga 94 berdasarkan konfluensi RSI, EMA, MACD, BB, dan RVOL.`,
         `5. Tulis tepat 3 poin technicalBreakdown dalam Bahasa Indonesia yang menyebut angka indikator aktual (RSI, EMA, MACD, RVOL, atau ATR).`,
         `6. Pastikan keyLevels.support < harga saat ini < keyLevels.resistance dan sebutkan level invalidation yang logis serta riskRewardRatio (contoh "1 : 2.4").`,

@@ -217,38 +217,41 @@ export function calculateATR(candles: OhlcvCandle[], period = 14): {
 }
 
 /**
- * Layer 1 Pre-Filter Momentum Scoring (400+ tokens -> Top 25 candidates).
- * Balances volume-to-liquidity velocity, 24h range position, and sustainable positive intraday trend.
+ * Layer 1 Pre-Filter Momentum Scoring (Pluang Whitelist tokens -> Top 25 candidates).
+ * Prioritizes abnormal volume velocity, upper 24h range breakout, and strong intraday momentum surge.
  */
 export function scoreInitialMomentum(asset: DiscoveredAsset): number {
   const safePrice = Math.max(asset.priceUsd, 1e-10);
   const range = Math.max(asset.high24hUsd - asset.low24hUsd, safePrice * 0.005);
   const rangePosition = Math.max(0, Math.min(1, (safePrice - asset.low24hUsd) / range));
+  const rangePercent = (range / safePrice) * 100;
 
   // Liquidity / volume velocity score (0..32)
   const logVol = Math.log10(Math.max(asset.volume24hUsd, 100_000));
-  const volumeScore = Math.max(0, Math.min(22, (logVol - 5.5) * 6.5));
+  const volumeScore = Math.max(0, Math.min(20, (logVol - 5.5) * 6.0));
   const turnoverRatio =
-    asset.marketCapUsd && asset.marketCapUsd > 0 ? asset.volume24hUsd / asset.marketCapUsd : 0.14;
-  const turnoverScore = Math.min(12, turnoverRatio * 28);
+    asset.marketCapUsd && asset.marketCapUsd > 0 ? asset.volume24hUsd / asset.marketCapUsd : 0.18;
+  const turnoverScore = Math.min(14, turnoverRatio * 34);
 
-  // Price strength within 24h High/Low band (0..30) — rewards holding upper quadrant
-  const rangeScore = rangePosition * 30;
+  // Price strength within 24h High/Low band (0..28) — rewards holding upper breakout quadrant
+  const rangeScore = rangePosition * 24 + Math.min(6, Math.max(0, rangePercent - 3) * 0.5);
 
-  // Intraday momentum trend (0..36) — sweet spot +1.5% to +16% avoids dead coins & extreme blow-off tops
+  // Intraday momentum & breakout potential (0..38) — favors explosive +2.5% to +22% setups
   const chg = asset.change24hPercent;
   let trendScore = 0;
-  if (chg >= 1.2 && chg <= 18) {
-    trendScore = 18 + Math.min(18, chg * 1.15);
-  } else if (chg > 18 && chg <= 40) {
-    trendScore = 30 - (chg - 18) * 0.4;
-  } else if (chg > 0 && chg < 1.2) {
-    trendScore = 10 + chg * 6;
-  } else if (chg <= -4 && chg >= -12) {
-    // Oversold bounce candidate
-    trendScore = 11;
+  if (chg >= 2.5 && chg <= 22) {
+    trendScore = 20 + Math.min(18, chg * 1.15);
+  } else if (chg > 22 && chg <= 45) {
+    trendScore = 33 - (chg - 22) * 0.35;
+  } else if (chg >= 0.8 && chg < 2.5) {
+    trendScore = 13 + chg * 4;
+  } else if (chg > 0 && chg < 0.8) {
+    trendScore = 9 + chg * 4;
+  } else if (chg <= -3.5 && chg >= -12) {
+    // High-volatility oversold reversal setup
+    trendScore = 12;
   } else {
-    trendScore = Math.max(0, 8 + chg * 0.5);
+    trendScore = Math.max(0, 7 + chg * 0.5);
   }
 
   return Number((volumeScore + turnoverScore + rangeScore + trendScore).toFixed(2));
@@ -268,9 +271,9 @@ export function selectTopCandidates(
 }
 
 /**
- * Layer 2 Deep Quantitative Technical Screener:
- * Computes RSI(14), EMA(9,21,50,200), MACD(12,26,9), BB(20,2), RVOL, ATR(14)
- * and synthesizes a deterministic bullishConfluenceScore (0-100).
+ * Layer 2 Deep Quantitative Technical & High-Upside Breakout Screener:
+ * Computes RSI(14), EMA(9,21,50,200), MACD(12,26,9), BB(20,2), RVOL, ATR(14), and short-term price acceleration,
+ * giving highest weight to RVOL > 1.8x, Bollinger Squeeze Breakout, Bullish MACD Cross, and Momentum Surge.
  */
 export function computeTechnicalIndicators(
   candles: OhlcvCandle[],
@@ -280,9 +283,15 @@ export function computeTechnicalIndicators(
   const volumes = candles.map((c) => c.volume);
   const lastPrice = closes[closes.length - 1] ?? 1;
 
+  // Short-term price acceleration across last 4 candles (momentum surge detection)
+  const lookbackIdx = Math.max(0, closes.length - 5);
+  const anchorClose = closes[lookbackIdx] && closes[lookbackIdx] > 0 ? closes[lookbackIdx] : lastPrice;
+  const priceAccelerationPercent = Number((((lastPrice - anchorClose) / anchorClose) * 100).toFixed(2));
+  const hasMomentumSurge = priceAccelerationPercent >= 1.65;
+
   const rsi14 = calculateRSI(closes, 14);
   const rsiZone: TechnicalIndicators['rsiZone'] =
-    rsi14 >= 52 && rsi14 <= 68
+    rsi14 >= 52 && rsi14 <= 70
       ? 'Bullish Momentum'
       : rsi14 < 35
       ? 'Oversold Reversal'
@@ -311,40 +320,56 @@ export function computeTechnicalIndicators(
   const rvol = calculateRVOL(volumes, 20);
   const { atr14, atrPercent } = calculateATR(candles, 14);
 
-  // Bullish Confluence Score (0..100)
-  let score = 26;
+  // High-Upside Breakout & Pump Confluence Score (0..100)
+  let score = 24;
 
-  // 1. RSI contribution (max +20; sweet spot 52-68 ranks highest above overextended >75)
-  if (rsi14 >= 52 && rsi14 <= 68) score += 20;
-  else if (rsi14 < 35) score += 16; // oversold bounce setup
-  else if (rsi14 > 68 && rsi14 <= 75) score += 11;
-  else if (rsi14 >= 45 && rsi14 < 52) score += 9;
-  else if (rsi14 > 75) score += 4;
+  // 1. Abnormal Volume Surge (RVOL > 1.8x receives highest breakout priority, max +22)
+  if (rvol >= 2.2) score += 22;
+  else if (rvol > 1.8) score += 19;
+  else if (rvol >= 1.4) score += 13;
+  else if (rvol >= 1.05) score += 7;
 
-  // 2. EMA alignment (max +22)
-  if (emaShortBullish) score += 11;
-  if (emaMediumBullish) score += 7;
-  if (lastPrice > ema9 && ema9 > ema21) score += 4;
+  // 2. Bollinger Band Squeeze Breakout & Volatility Expansion (max +18)
+  if (bb.isBreakout && bb.isSqueeze) score += 18;
+  else if (bb.isBreakout) score += 14;
+  else if (bb.isSqueeze && lastPrice >= bb.middle) score += 10;
 
-  // 3. MACD momentum (max +15)
-  if (macd.bullishCross) score += 9;
-  if (macd.expanding) score += 6;
+  // 3. Bullish MACD Crossover & Expanding Histogram (max +16)
+  if (macd.bullishCross && macd.expanding) score += 16;
+  else if (macd.bullishCross) score += 11;
+  else if (macd.expanding) score += 7;
 
-  // 4. Bollinger Squeeze & Breakout (max +12)
-  if (bb.isBreakout && bb.isSqueeze) score += 12;
-  else if (bb.isBreakout) score += 8;
-  else if (bb.isSqueeze && lastPrice >= bb.middle) score += 7;
+  // 4. EMA Trend Ribbon & Short-Term Momentum Surge (max +22)
+  if (emaShortBullish) score += 10;
+  if (emaMediumBullish) score += 6;
+  if (lastPrice > ema9 && ema9 > ema21) score += 3;
+  if (hasMomentumSurge) score += 6;
+  else if (priceAccelerationPercent >= 0.75) score += 3;
 
-  // 5. Relative Volume accumulation (max +15)
-  if (rvol >= 2.0) score += 15;
-  else if (rvol >= 1.35) score += 11;
-  else if (rvol >= 1.05) score += 6;
+  // 5. RSI Momentum Sweet Spot (max +18; 52-70 prime breakout zone, <35 reversal coil)
+  if (rsi14 >= 52 && rsi14 <= 70) score += 18;
+  else if (rsi14 < 35) score += 15;
+  else if (rsi14 > 70 && rsi14 <= 76) score += 12;
+  else if (rsi14 >= 45 && rsi14 < 52) score += 8;
+  else if (rsi14 > 76) score += 5;
 
   const bullishConfluenceScore = Math.max(15, Math.min(98, Math.round(score)));
 
+  const isBreakoutAlert =
+    (rvol > 1.8 && (bb.isBreakout || macd.bullishCross || hasMomentumSurge)) ||
+    (bb.isSqueeze && bb.isBreakout && macd.bullishCross) ||
+    (bullishConfluenceScore >= 78 && rvol >= 1.5);
+
+  const isHighUpsideCandidate =
+    isBreakoutAlert || (bullishConfluenceScore >= 68 && (atrPercent >= 1.4 || hasMomentumSurge));
+
   // Identify primary readable technical pattern
   const patternParts: string[] = [];
-  if (emaShortBullish && lastPrice > ema21) {
+  if (bb.isBreakout && bb.isSqueeze) {
+    patternParts.push('Bollinger Squeeze Breakout');
+  } else if (bb.isBreakout) {
+    patternParts.push('Upper Band Breakout');
+  } else if (emaShortBullish && lastPrice > ema21) {
     patternParts.push('EMA 9/21 Bullish Cross');
   } else if (rsi14 < 35) {
     patternParts.push(`RSI Oversold Reversal (${rsi14})`);
@@ -354,17 +379,15 @@ export function computeTechnicalIndicators(
     patternParts.push('Konsolidasi Intraday');
   }
 
-  if (bb.isBreakout && bb.isSqueeze) {
-    patternParts.push('Bollinger Squeeze Breakout');
-  } else if (bb.isBreakout) {
-    patternParts.push('Upper Band Breakout');
-  } else if (bb.isSqueeze) {
-    patternParts.push('Bollinger Squeeze');
+  if (rvol > 1.8) {
+    patternParts.push(`RVOL Surge ${rvol.toFixed(1)}x`);
   } else if (macd.bullishCross && macd.expanding) {
     patternParts.push('MACD Histogram Ekspansi');
-  }
-
-  if (rvol >= 1.35) {
+  } else if (hasMomentumSurge) {
+    patternParts.push(`Momentum Surge +${priceAccelerationPercent.toFixed(1)}%`);
+  } else if (bb.isSqueeze) {
+    patternParts.push('Bollinger Squeeze');
+  } else if (rvol >= 1.35) {
     patternParts.push(`RVOL ${rvol.toFixed(1)}x`);
   }
 
@@ -397,6 +420,9 @@ export function computeTechnicalIndicators(
     atrPercent,
     bullishConfluenceScore,
     detectedPattern,
+    priceAccelerationPercent,
+    isBreakoutAlert,
+    isHighUpsideCandidate,
   };
 }
 
@@ -415,8 +441,8 @@ export function candlesToPricePoints(candles: OhlcvCandle[], maxPoints = 14): Pr
 }
 
 /**
- * Generates an ATR-calibrated quantitative baseline prediction from actual Layer-2 indicators.
- * Explicitly tagged source: 'quant' (never impersonates Gemini output).
+ * Generates an ATR- and Breakout-calibrated quantitative baseline prediction from actual Layer-2 indicators.
+ * Calibrated to detect explosive +5.0% to +16.5% upside setups on high-confluence crypto breakouts.
  */
 export function buildQuantitativePrediction(
   asset: DiscoveredAsset,
@@ -428,28 +454,67 @@ export function buildQuantitativePrediction(
   const score = indicators.bullishConfluenceScore;
 
   const direction: SignalDirection =
-    score >= 58 ? 'BULLISH' : score <= 40 ? 'BEARISH' : 'NEUTRAL';
+    score >= 56 ? 'BULLISH' : score <= 40 ? 'BEARISH' : 'NEUTRAL';
 
-  // Calibrate target move strictly against ATR(14) and horizon duration
+  // Calibrate target move against ATR(14), horizon duration, and breakout momentum multipliers
   const horizonFactor =
-    timeframeHours === 0.5 ? 0.35 : timeframeHours === 1 ? 0.65 : timeframeHours === 4 ? 1.15 : timeframeHours === 12 ? 1.85 : 2.6;
-  const baseAtrMove = Math.max(0.45, Math.min(indicators.atrPercent, 6.5)) * horizonFactor;
+    timeframeHours === 0.5
+      ? 0.75
+      : timeframeHours === 1
+      ? 1.25
+      : timeframeHours === 4
+      ? 1.95
+      : timeframeHours === 12
+      ? 2.65
+      : 3.35;
+  const effectiveAtr = Math.max(
+    asset.category === 'CRYPTO' ? 1.55 : 0.65,
+    Math.min(indicators.atrPercent, 7.5)
+  );
+  const baseAtrMove = effectiveAtr * horizonFactor;
+
+  // Breakout amplification when RVOL > 1.8x, Bollinger Breakout, or Bullish MACD Cross co-occur
+  let breakoutBonus = 0;
+  if (asset.category === 'CRYPTO' && direction === 'BULLISH') {
+    if (indicators.rvol > 1.8) breakoutBonus += 1.45;
+    else if (indicators.rvol >= 1.4) breakoutBonus += 0.75;
+    if (indicators.bbBreakout && indicators.bbSqueeze) breakoutBonus += 1.65;
+    else if (indicators.bbBreakout) breakoutBonus += 1.1;
+    if (indicators.macdBullishCross && indicators.macdExpanding) breakoutBonus += 0.95;
+    if ((indicators.priceAccelerationPercent ?? 0) >= 1.65) breakoutBonus += 0.85;
+  }
 
   let pct: number;
   if (direction === 'BULLISH') {
-    const convictionScale = 0.75 + ((score - 55) / 45) * 0.65;
-    pct = Math.min(asset.category === 'US_STOCK' ? 4.8 : 14.5, baseAtrMove * convictionScale);
+    const convictionScale = 0.85 + Math.max(0, (score - 54) / 44) * 0.85;
+    const rawBullishMove = baseAtrMove * convictionScale + breakoutBonus;
+    const floorForBreakout =
+      asset.category === 'CRYPTO' && (indicators.isBreakoutAlert || score >= 72)
+        ? Math.min(14.8, 5.15 + ((score - 68) / 30) * 3.8 + (indicators.rvol > 1.8 ? 1.2 : 0))
+        : 0;
+    pct = Math.min(
+      asset.category === 'US_STOCK' ? 5.4 : 16.8,
+      Math.max(rawBullishMove, floorForBreakout)
+    );
   } else if (direction === 'BEARISH') {
     pct = -Math.min(asset.category === 'US_STOCK' ? 4.2 : 11.0, baseAtrMove * 0.85);
   } else {
-    pct = (asset.change24hPercent >= 0 ? 1 : -1) * Math.min(1.1, baseAtrMove * 0.35);
+    pct = (asset.change24hPercent >= 0 ? 1 : -1) * Math.min(1.4, baseAtrMove * 0.35);
   }
   pct = Number(pct.toFixed(2));
 
   const targetPriceUsd = safePrice * (1 + pct / 100);
   const probabilityPercent = Math.max(
     55,
-    Math.min(92, Math.round(54 + (score / 100) * 34 + (indicators.rvol >= 1.5 ? 4 : 0)))
+    Math.min(
+      94,
+      Math.round(
+        54 +
+          (score / 100) * 34 +
+          (indicators.rvol > 1.8 ? 5 : indicators.rvol >= 1.4 ? 3 : 0) +
+          (indicators.bbBreakout ? 2 : 0)
+      )
+    )
   );
   const confidenceLevel =
     probabilityPercent >= 80 ? 'Very High' : probabilityPercent >= 68 ? 'High' : 'Moderate';
@@ -471,7 +536,7 @@ export function buildQuantitativePrediction(
 
   const rewardDist = Math.abs(targetPriceUsd - safePrice);
   const riskDist = Math.max(Math.abs(safePrice - invalidation), safePrice * 0.005);
-  const rrNumeric = Math.max(1.1, Math.min(4.5, rewardDist / riskDist));
+  const rrNumeric = Math.max(1.1, Math.min(4.8, rewardDist / riskDist));
 
   const formatNum = (n: number) =>
     n >= 1 ? `$${n.toFixed(2)}` : n >= 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(6)}`;
@@ -491,6 +556,9 @@ export function buildQuantitativePrediction(
       2
     )}%, menempatkan support di ${formatNum(support)} dan resistance di ${formatNum(resistance)}.`,
   ];
+
+  const isHighUpside = pct >= 5.0;
+  const isBreakoutAlert = Boolean(indicators.isBreakoutAlert);
 
   return {
     symbol: asset.symbol,
@@ -513,7 +581,70 @@ export function buildQuantitativePrediction(
     riskRewardRatio: `1 : ${rrNumeric.toFixed(1)}`,
     source: 'quant',
     generatedAt: new Date().toISOString(),
+    isHighUpside,
+    isBreakoutAlert,
   };
+}
+
+/**
+ * Ranks Top 10 Spot Crypto candidates with High-Upside Priority (>= +5.0% predictedChangePercent first).
+ * If fewer than `limit` coins reach >= +5.0% in a quiet market, all >= +5.0% coins are ranked at the top,
+ * and remaining slots are filled with the highest-probability/confluence momentum runners tagged with
+ * `isFallbackMomentum: true` ("Top Momentum Tersedia").
+ */
+export function selectHighUpsideTop10<T extends DiscoveredAsset & { indicators: TechnicalIndicators }>(
+  evaluatedCryptos: T[],
+  timeframeHours: TimeframeHours,
+  limit = 10
+): Array<T & { rank: number; isFallbackMomentum: boolean; quantPrediction: ExpertPrediction }> {
+  const withQuant = evaluatedCryptos.map((asset) => {
+    const quantPrediction = buildQuantitativePrediction(asset, asset.indicators, 0, timeframeHours);
+    return {
+      asset,
+      quantPrediction,
+      isHighUpside: quantPrediction.predictedChangePercent >= 5.0,
+    };
+  });
+
+  const highUpsideBucket = withQuant
+    .filter((item) => item.isHighUpside)
+    .sort((a, b) => {
+      const breakoutA = a.asset.indicators.isBreakoutAlert ? 1 : 0;
+      const breakoutB = b.asset.indicators.isBreakoutAlert ? 1 : 0;
+      if (breakoutA !== breakoutB) return breakoutB - breakoutA;
+      const pctDiff = b.quantPrediction.predictedChangePercent - a.quantPrediction.predictedChangePercent;
+      if (Math.abs(pctDiff) >= 0.4) return pctDiff;
+      return b.asset.indicators.bullishConfluenceScore - a.asset.indicators.bullishConfluenceScore;
+    });
+
+  const fallbackMomentumBucket = withQuant
+    .filter((item) => !item.isHighUpside)
+    .sort((a, b) => {
+      const probDiff = b.quantPrediction.probabilityPercent - a.quantPrediction.probabilityPercent;
+      if (probDiff !== 0) return probDiff;
+      const scoreDiff =
+        b.asset.indicators.bullishConfluenceScore - a.asset.indicators.bullishConfluenceScore;
+      if (scoreDiff !== 0) return scoreDiff;
+      return b.quantPrediction.predictedChangePercent - a.quantPrediction.predictedChangePercent;
+    });
+
+  const combined = [
+    ...highUpsideBucket.map((item) => ({ ...item, isFallbackMomentum: false })),
+    ...fallbackMomentumBucket.map((item) => ({ ...item, isFallbackMomentum: true })),
+  ].slice(0, limit);
+
+  return combined.map((entry, idx) => {
+    const rank = idx + 1;
+    return {
+      ...entry.asset,
+      rank,
+      isFallbackMomentum: entry.isFallbackMomentum,
+      quantPrediction: {
+        ...entry.quantPrediction,
+        rank,
+      },
+    };
+  });
 }
 
 /**

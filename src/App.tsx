@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BellRing, CheckCircle2, Clock, Volume2, X } from 'lucide-react';
 import { Footer } from './components/Footer';
 import { HeroSpotlight } from './components/HeroSpotlight';
 import { MultiStageLoader } from './components/MultiStageLoader';
@@ -15,6 +16,7 @@ import {
   type ScanProgressInfo,
 } from './services/marketDiscovery';
 import type {
+  ActiveExecutionReminder,
   AssetFilterTab,
   DiscoveredAsset,
   ExpertPrediction,
@@ -22,10 +24,15 @@ import type {
   ScreenerAsset,
   TimeframeHours,
 } from './types/market';
-import { buildQuantitativePrediction } from './utils/indicators';
+import {
+  buildQuantitativePrediction,
+  selectHighUpsideTop10,
+} from './utils/indicators';
 import {
   buildTrajectorySeries,
   filterScreenerAssets,
+  formatSignedPercent,
+  formatUsdPrice,
   makePredictionCacheKey,
 } from './utils/marketMath';
 import {
@@ -35,6 +42,17 @@ import {
   type EntryPlanMode,
   type EntryPlanState,
 } from './utils/executionWindow';
+import {
+  createExecutionReminder,
+  evaluateReminderTriggers,
+  formatReminderCountdownShort,
+  loadActiveReminders,
+  playGentleTakeProfitChime,
+  requestBrowserNotificationPermission,
+  saveActiveReminders,
+  sendBrowserExecutionNotification,
+  type ReminderAlertToast,
+} from './utils/executionReminder';
 import { DEFAULT_SIMULATION_CAPITAL_IDR } from './utils/profitSimulator';
 import {
   loadLastScanSnapshot,
@@ -46,6 +64,66 @@ type SessionView = 'standby' | 'loading' | 'active';
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
+}
+
+/**
+ * Re-ranks the 10 Pluang Spot Crypto assets (preserving pinned GOOGL at index 0)
+ * using the latest predictions map so that all coins with predictedChangePercent >= +5.0%
+ * appear at the top first, and remaining slots < +5.0% are marked with isFallbackMomentum: true.
+ */
+function rerankScreenerAssetsByHighUpside(
+  assets: ScreenerAsset[],
+  predictionsMap: Record<string, ExpertPrediction>,
+  timeframeHours: TimeframeHours
+): ScreenerAsset[] {
+  const pinnedAssets = assets.filter((a) => a.isPinned || a.category === 'US_STOCK');
+  const cryptoAssets = assets.filter((a) => !a.isPinned && a.category === 'CRYPTO');
+
+  const evaluated = cryptoAssets.map((asset) => {
+    const key = makePredictionCacheKey(asset.symbol, timeframeHours);
+    const pred =
+      predictionsMap[key] ??
+      buildQuantitativePrediction(asset, asset.indicators, asset.rank, timeframeHours);
+    return {
+      asset,
+      pred,
+      isHighUpside: pred.predictedChangePercent >= 5.0,
+    };
+  });
+
+  const highUpsideBucket = evaluated
+    .filter((item) => item.isHighUpside)
+    .sort((a, b) => {
+      const breakoutA = a.pred.isBreakoutAlert || a.asset.indicators.isBreakoutAlert ? 1 : 0;
+      const breakoutB = b.pred.isBreakoutAlert || b.asset.indicators.isBreakoutAlert ? 1 : 0;
+      if (breakoutA !== breakoutB) return breakoutB - breakoutA;
+      const pctDiff = b.pred.predictedChangePercent - a.pred.predictedChangePercent;
+      if (Math.abs(pctDiff) >= 0.4) return pctDiff;
+      return b.asset.indicators.bullishConfluenceScore - a.asset.indicators.bullishConfluenceScore;
+    });
+
+  const fallbackBucket = evaluated
+    .filter((item) => !item.isHighUpside)
+    .sort((a, b) => {
+      const probDiff = b.pred.probabilityPercent - a.pred.probabilityPercent;
+      if (probDiff !== 0) return probDiff;
+      const scoreDiff =
+        b.asset.indicators.bullishConfluenceScore - a.asset.indicators.bullishConfluenceScore;
+      if (scoreDiff !== 0) return scoreDiff;
+      return b.pred.predictedChangePercent - a.pred.predictedChangePercent;
+    });
+
+  const rankedCrypto: ScreenerAsset[] = [
+    ...highUpsideBucket.map((item) => ({ ...item.asset, isFallbackMomentum: false })),
+    ...fallbackBucket.map((item) => ({ ...item.asset, isFallbackMomentum: true })),
+  ]
+    .slice(0, 10)
+    .map((asset, idx) => ({
+      ...asset,
+      rank: idx + 1,
+    }));
+
+  return [...pinnedAssets, ...rankedCrypto];
 }
 
 export default function App() {
@@ -76,6 +154,12 @@ export default function App() {
   const [capitalIdr, setCapitalIdr] = useState<number>(DEFAULT_SIMULATION_CAPITAL_IDR);
   const [entryPlan, setEntryPlan] = useState<EntryPlanState>(() => createDefaultEntryPlan(Date.now()));
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  // Multi-Layer Execution Reminders (persisted in localStorage, 0 API quota)
+  const [activeReminders, setActiveReminders] = useState<ActiveExecutionReminder[]>(() =>
+    loadActiveReminders()
+  );
+  const [reminderAlerts, setReminderAlerts] = useState<ReminderAlertToast[]>([]);
 
   const [predictionsMap, setPredictionsMap] = useState<Record<string, ExpertPrediction>>({});
   const [scanProgress, setScanProgress] = useState<ScanProgressInfo>({ stage: 1 });
@@ -182,10 +266,12 @@ export default function App() {
           }
           geminiNotice = `Pemindaian selesai: ${scan.totalDiscovered.toLocaleString(
             'id-ID'
-          )} aset dipindai → GOOGL + Top ${Math.max(
+          )} aset Pluang dipindai → GOOGL + Top ${Math.max(
             0,
             predictions.length - 1
-          )} dianalisis untuk horizon ${targetHours} Jam.`;
+          )} High-Upside dianalisis untuk horizon ${
+            targetHours === 0.5 ? '30 Menit' : `${targetHours} Jam`
+          }.`;
         } catch (err) {
           if (isAbortError(err) || controller.signal.aborted) return;
           geminiErr =
@@ -196,14 +282,20 @@ export default function App() {
 
         if (controller.signal.aborted) return;
 
-        setScreenerAssets(scan.screenerAssets);
+        const rerankedAssets = rerankScreenerAssetsByHighUpside(
+          scan.screenerAssets,
+          mergedPredictions,
+          targetHours
+        );
+
+        setScreenerAssets(rerankedAssets);
         setCryptoPool(scan.cryptoPool);
         setTotalDiscovered(scan.totalDiscovered);
         setUsdIdrRate(scan.usdIdrRate || DEFAULT_USD_IDR_RATE);
         setMarketStatus(scan.marketStatus);
         setPredictionsMap(mergedPredictions);
         setSelectedSymbol((prev) =>
-          scan.screenerAssets.some((a) => a.symbol === prev) ? prev : 'GOOGL'
+          rerankedAssets.some((a) => a.symbol === prev) ? prev : 'GOOGL'
         );
         setPredictionError(geminiErr);
         setBatchNotice(geminiNotice);
@@ -219,7 +311,7 @@ export default function App() {
           marketStatus: scan.marketStatus,
           totalDiscovered: scan.totalDiscovered,
           selectedSymbol: 'GOOGL',
-          screenerAssets: scan.screenerAssets,
+          screenerAssets: rerankedAssets,
           customAsset: null,
           cryptoPool: scan.cryptoPool,
           predictionsMap: mergedPredictions,
@@ -260,7 +352,13 @@ export default function App() {
     const snapshot = cachedScan ?? loadLastScanSnapshot();
     if (!snapshot) return;
 
-    setScreenerAssets(snapshot.screenerAssets);
+    const reranked = rerankScreenerAssetsByHighUpside(
+      snapshot.screenerAssets,
+      snapshot.predictionsMap,
+      snapshot.timeframeHours
+    );
+
+    setScreenerAssets(reranked);
     setCustomAsset(snapshot.customAsset);
     setCryptoPool(snapshot.cryptoPool);
     setTotalDiscovered(snapshot.totalDiscovered);
@@ -280,15 +378,83 @@ export default function App() {
     setSessionView('active');
   }, [cachedScan]);
 
-  // 1-second local clock for live Execution Window countdown (only ticks in active mode, 0 API calls)
+  // 1-second local clock for live Execution Window countdown & Multi-Layer Take Profit Reminders (0 API calls)
   useEffect(() => {
-    if (sessionView !== 'active') return;
+    if (sessionView !== 'active' && activeReminders.length === 0) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+
+      setActiveReminders((prevReminders) => {
+        if (prevReminders.length === 0) return prevReminders;
+        let changed = false;
+        const newlyTriggeredAlerts: ReminderAlertToast[] = [];
+
+        const updated = prevReminders.map((rem) => {
+          const trigger = evaluateReminderTriggers(rem, currentNow);
+          if (!trigger) return rem;
+
+          changed = true;
+          if (trigger === 'FIVE_MIN_WARNING') {
+            const title = `⏳ 5 Menit Menuju Target Jual ${rem.symbol}`;
+            const message = `Bersiap Take Profit ${rem.symbol} di Pluang pada ${rem.exitLabelWib} (Target ${formatUsdPrice(
+              rem.targetPriceUsd
+            )} · ${formatSignedPercent(rem.predictedChangePercent)}).`;
+
+            playGentleTakeProfitChime('FIVE_MIN_WARNING');
+            sendBrowserExecutionNotification(title, message);
+            newlyTriggeredAlerts.push({
+              id: `${rem.id}-5min-${currentNow}`,
+              reminderId: rem.id,
+              symbol: rem.symbol,
+              type: 'FIVE_MIN_WARNING',
+              title,
+              message,
+              targetLabelWib: rem.exitLabelWib,
+              entryPriceUsd: rem.entryPriceUsd,
+              targetPriceUsd: rem.targetPriceUsd,
+              predictedChangePercent: rem.predictedChangePercent,
+              triggeredAtMs: currentNow,
+            });
+            return { ...rem, notified5MinBefore: true };
+          }
+
+          const title = `🎯 Waktunya Take Profit ${rem.symbol} di Pluang!`;
+          const message = `Target Jam Jual ${rem.exitLabelWib} telah tercapai untuk ${rem.symbol} (Entry ${formatUsdPrice(
+            rem.entryPriceUsd
+          )} → Target ${formatUsdPrice(rem.targetPriceUsd)}).`;
+
+          playGentleTakeProfitChime('TARGET_REACHED');
+          sendBrowserExecutionNotification(title, message);
+          newlyTriggeredAlerts.push({
+            id: `${rem.id}-target-${currentNow}`,
+            reminderId: rem.id,
+            symbol: rem.symbol,
+            type: 'TARGET_REACHED',
+            title,
+            message,
+            targetLabelWib: rem.exitLabelWib,
+            entryPriceUsd: rem.entryPriceUsd,
+            targetPriceUsd: rem.targetPriceUsd,
+            predictedChangePercent: rem.predictedChangePercent,
+            triggeredAtMs: currentNow,
+          });
+          return { ...rem, notified5MinBefore: true, notifiedTargetReached: true };
+        });
+
+        if (changed) {
+          saveActiveReminders(updated);
+          if (newlyTriggeredAlerts.length > 0) {
+            setReminderAlerts((prev) => [...newlyTriggeredAlerts, ...prev].slice(0, 4));
+          }
+          return updated;
+        }
+        return prevReminders;
+      });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [sessionView]);
+  }, [sessionView, activeReminders.length]);
 
   // Clean up any active scan request on unmount
   useEffect(() => {
@@ -338,6 +504,59 @@ export default function App() {
     () => getAssetMarketSessionStatus(selectedAsset.category, nowMs, executionWindow.exitMs),
     [selectedAsset.category, nowMs, executionWindow.exitMs]
   );
+
+  const activeReminderForSelectedSymbol = useMemo(
+    () => activeReminders.find((r) => r.symbol === selectedAsset.symbol) ?? null,
+    [activeReminders, selectedAsset.symbol]
+  );
+
+  const handleConfirmEntryReminder = useCallback(async () => {
+    void requestBrowserNotificationPermission();
+
+    const currentNow = Date.now();
+    const effectiveEntryMs =
+      executionWindow.exitMs <= currentNow ? currentNow : executionWindow.entryMs;
+    const effectiveExitMs =
+      executionWindow.exitMs <= currentNow
+        ? currentNow + Math.round(timeframeHours * 3_600_000)
+        : executionWindow.exitMs;
+
+    const newReminder = createExecutionReminder({
+      symbol: selectedAsset.symbol,
+      name: selectedAsset.name,
+      timeframeHours,
+      entryMs: effectiveEntryMs,
+      exitMs: effectiveExitMs,
+      entryLabelWib: executionWindow.entryLabel,
+      exitLabelWib: executionWindow.exitLabel,
+      entryPriceUsd: selectedAsset.priceUsd,
+      targetPriceUsd: activePrediction.targetPriceUsd,
+      predictedChangePercent: activePrediction.predictedChangePercent,
+      nowMs: currentNow,
+    });
+
+    playGentleTakeProfitChime('FIVE_MIN_WARNING');
+
+    setActiveReminders((prev) => {
+      const withoutSameSymbol = prev.filter((item) => item.symbol !== selectedAsset.symbol);
+      const next = [newReminder, ...withoutSameSymbol];
+      saveActiveReminders(next);
+      return next;
+    });
+  }, [selectedAsset, timeframeHours, executionWindow, activePrediction]);
+
+  const handleCancelReminder = useCallback((reminderId: string) => {
+    setActiveReminders((prev) => {
+      const next = prev.filter((item) => item.id !== reminderId);
+      saveActiveReminders(next);
+      return next;
+    });
+    setReminderAlerts((prev) => prev.filter((a) => a.reminderId !== reminderId));
+  }, []);
+
+  const handleDismissReminderAlert = useCallback((alertId: string) => {
+    setReminderAlerts((prev) => prev.filter((a) => a.id !== alertId));
+  }, []);
 
   const handleSelectEntryPreset = useCallback((mode: Exclude<EntryPlanMode, 'custom'>) => {
     const currentNow = Date.now();
@@ -429,8 +648,14 @@ export default function App() {
         ...predictionsMap,
         [makePredictionCacheKey(targetAsset.symbol, timeframeHours)]: prediction,
       };
+      const reranked = rerankScreenerAssetsByHighUpside(screenerAssets, nextMap, timeframeHours);
+      setScreenerAssets(reranked);
       setPredictionsMap(nextMap);
-      persistCurrentSnapshot({ predictionsMap: nextMap, selectedSymbol: targetAsset.symbol });
+      persistCurrentSnapshot({
+        screenerAssets: reranked,
+        predictionsMap: nextMap,
+        selectedSymbol: targetAsset.symbol,
+      });
     } catch (err) {
       if (seq !== predictSeqRef.current) return;
       const msg =
@@ -458,14 +683,18 @@ export default function App() {
       for (const item of predictions) {
         nextMap[makePredictionCacheKey(item.symbol, timeframeHours)] = item;
       }
+      const reranked = rerankScreenerAssetsByHighUpside(screenerAssets, nextMap, timeframeHours);
+      setScreenerAssets(reranked);
       setPredictionsMap(nextMap);
       setBatchNotice(
         `Analisis AI Batch selesai: GOOGL + Top ${Math.max(
           0,
           predictions.length - 1
-        )} crypto diperbarui untuk horizon ${timeframeHours} Jam (1 request).`
+        )} crypto Pluang diperbarui untuk horizon ${
+          timeframeHours === 0.5 ? '30 Menit' : `${timeframeHours} Jam`
+        } (1 request).`
       );
-      persistCurrentSnapshot({ predictionsMap: nextMap });
+      persistCurrentSnapshot({ screenerAssets: reranked, predictionsMap: nextMap });
     } catch (err) {
       const msg =
         err instanceof Error
@@ -477,7 +706,7 @@ export default function App() {
     }
   };
 
-  // Unrestricted On-Demand Token Search handler (works from Active or directly from Standby search bar)
+  // Pluang Whitelist On-Demand Token Search handler (works from Active or directly from Standby search bar)
   const handleAnalyzeOnDemandToken = async (rawSymbol: string) => {
     const clean = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (clean.length < 2) return;
@@ -529,7 +758,7 @@ export default function App() {
       const msg =
         err instanceof Error
           ? err.message
-          : `Token ${clean} tidak ditemukan di feed pasar aktif.`;
+          : `Token ${clean} tidak ditemukan di daftar koin aktif Pluang Spot.`;
       if (sessionView === 'standby') {
         setStandbyError(msg);
       } else {
@@ -597,6 +826,69 @@ export default function App() {
         compact={sessionView !== 'active'}
       />
 
+      {/* On-Screen Frosted Glass Multi-Layer Take Profit / 5-Minute Alert Modal/Toast */}
+      {reminderAlerts.length > 0 && (
+        <div
+          data-testid="reminder-alert-toast-container"
+          className="fixed bottom-5 right-4 sm:right-6 z-50 flex flex-col gap-3 max-w-md w-[calc(100vw-2rem)]"
+        >
+          {reminderAlerts.map((alert) => {
+            const isTargetReached = alert.type === 'TARGET_REACHED';
+            return (
+              <div
+                key={alert.id}
+                role="alert"
+                data-testid="reminder-alert-toast"
+                className={`rounded-2xl backdrop-blur-2xl p-4 sm:p-5 shadow-[0_20px_50px_-12px_rgba(0,0,0,0.85)] border transition-all ${
+                  isTargetReached
+                    ? 'bg-[#0A0D12]/90 border-[#10B981]/45'
+                    : 'bg-[#0A0D12]/90 border-[#3B82F6]/45'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    {isTargetReached ? (
+                      <CheckCircle2 className="w-5 h-5 text-[#10B981] shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Clock className="w-5 h-5 text-[#60A5FA] shrink-0" aria-hidden="true" />
+                    )}
+                    <h3 className="text-sm sm:text-[15px] font-bold text-[#F8FAFC]">
+                      {alert.title}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Tutup notifikasi reminder"
+                    onClick={() => handleDismissReminderAlert(alert.id)}
+                    className="p-1 rounded-lg text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <p className="mt-2 text-xs sm:text-[13px] text-[#CBD5E1] leading-relaxed">
+                  {alert.message}
+                </p>
+
+                <div className="mt-3 pt-2.5 border-t border-white/[0.08] flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+                  <span className="inline-flex items-center gap-1.5 text-[#10B981] font-medium">
+                    <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Web Audio Chime Aktif</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleDismissReminderAlert(alert.id)}
+                    className="px-3 py-1 rounded-lg text-xs font-semibold text-[#F8FAFC] bg-white/[0.08] hover:bg-white/[0.14] transition-colors cursor-pointer"
+                  >
+                    Mengerti
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Main Content Area: 100dvh Centered Welcome Screen -> Multi-Stage Loader -> Active 65/35 Workspace */}
       <main
         className={`relative z-10 flex-1 mx-auto w-full max-w-[1400px] px-4 sm:px-6 lg:px-8 ${
@@ -626,6 +918,60 @@ export default function App() {
 
         {sessionView === 'active' && (
           <>
+            {/* Active Reminder Monitoring Bar at Top of Dashboard */}
+            {activeReminders.length > 0 && (
+              <div
+                data-testid="active-reminder-bar"
+                className="mb-5 flex flex-col gap-2.5"
+              >
+                {activeReminders.map((rem) => {
+                  const remainingMs = rem.exitMs - nowMs;
+                  const countdownLabel = formatReminderCountdownShort(remainingMs);
+                  return (
+                    <div
+                      key={rem.id}
+                      className="rounded-2xl bg-gradient-to-r from-[#3B82F6]/[0.12] via-[#6366F1]/[0.10] to-[#10B981]/[0.10] backdrop-blur-2xl border border-white/[0.14] px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.12)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectAsset(rem.symbol)}
+                        className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer group"
+                      >
+                        <BellRing
+                          className="w-4 h-4 text-[#10B981] shrink-0 animate-pulse"
+                          aria-hidden="true"
+                        />
+                        <p className="text-xs sm:text-sm text-[#F8FAFC] tabular-nums">
+                          <span className="font-semibold">🔔 Reminder Aktif: {rem.symbol}</span>
+                          <span aria-hidden="true" className="mx-2 text-[#64748B]">•</span>
+                          <span className="text-[#E2E8F0]">
+                            Target Jual <strong className="text-[#10B981]">{rem.exitLabelWib}</strong>
+                          </span>
+                          <span aria-hidden="true" className="mx-2 text-[#64748B]">•</span>
+                          <span className="font-semibold text-[#60A5FA]">
+                            Sisa {countdownLabel}
+                          </span>
+                          <span className="hidden md:inline text-xs text-[#94A3B8] ml-2">
+                            (Entry {formatUsdPrice(rem.entryPriceUsd)} → Target {formatUsdPrice(rem.targetPriceUsd)})
+                          </span>
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid={`cancel-active-reminder-${rem.symbol}`}
+                        onClick={() => handleCancelReminder(rem.id)}
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-200 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 transition-colors whitespace-nowrap cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Batalkan Reminder</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {batchNotice && (
               <div
                 role="status"
@@ -658,8 +1004,12 @@ export default function App() {
                   entryPlan={entryPlan}
                   executionWindow={executionWindow}
                   marketSession={selectedMarketSession}
+                  activeReminderForSymbol={activeReminderForSelectedSymbol}
+                  nowMs={nowMs}
                   onSelectEntryPreset={handleSelectEntryPreset}
                   onCustomEntryTimeChange={handleCustomEntryTimeChange}
+                  onConfirmEntryReminder={() => void handleConfirmEntryReminder()}
+                  onCancelReminder={handleCancelReminder}
                   onAnalyzeAsset={() => void handleAnalyzeSingleAsset(selectedAsset, true)}
                 />
               </div>
@@ -698,3 +1048,4 @@ export default function App() {
     </div>
   );
 }
+
