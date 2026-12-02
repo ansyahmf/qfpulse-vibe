@@ -1,0 +1,6 @@
+{
+  "name": "PluangPulse AI",
+  "description": "Prediksi pergerakan harga saham AS GOOGL dan aset Spot Crypto Pluang berbasis AI dengan target persentase, horizon jam, dan probabilitas oleh programf.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
